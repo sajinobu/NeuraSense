@@ -1,0 +1,10 @@
+# Ignore Virtual Environments
+venv/
+env/
+
+# Ignore AI Models (Share these via Google Drive/Discord instead)
+*.pt
+*.onnx
+
+# Ignore Python Cache
+__pycache__/

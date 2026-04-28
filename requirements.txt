@@ -1,0 +1,6 @@
+# Base AI and Vision Libraries
+ultralytics
+opencv-python
+
+# Note: Do NOT put onnxruntime in this list! 
+# Teammates must install their specific hardware version manually.
