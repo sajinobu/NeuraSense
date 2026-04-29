@@ -1,4 +1,4 @@
-🚀 AppCase Traffic Vision - Developer Setup
+Developer Setup
 
 1. Clone the Repository
 Download the code and open the folder in VS Code.
