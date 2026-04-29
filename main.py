@@ -35,7 +35,7 @@ custom_names = {
     5: 'Sedan', 6: 'Tricycle', 7: 'Truck', 8: 'Tuktuk', 9: 'Van'
 }
 
-stream_url = "https://e1-eu8.angelcam.com/cameras/108466/streams/hls/playlist.m3u8?token=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9%2EeyJpYXQiOjE3NzczNjg4NjMsIm5iZiI6MTc3NzM2ODc0MywiZXhwIjoxNzc3Mzc2MDYzLCJkaWQiOiIxMDg0NjYifQ%2Eo9cVBz8bqX99wPAbcp039S%5FLNmVOOAJAg2qAewkVJHk" 
+stream_url = "https://e1-eu8.angelcam.com/cameras/108466/streams/hls/playlist.m3u8?token=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9%2EeyJpYXQiOjE3Nzc0MjE5NzgsIm5iZiI6MTc3NzQyMTg1OCwiZXhwIjoxNzc3NDI5MTc4LCJkaWQiOiIxMDg0NjYifQ%2EfJRr54B0v5hdvOwV5RavtsgSXUdShLyoZba%2DlIpHRYo" 
 cap = cv2.VideoCapture(stream_url)
 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 

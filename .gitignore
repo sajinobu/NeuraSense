@@ -1,6 +1,7 @@
 # Ignore Virtual Environments
 venv/
 env/
+.venv/
 
 # Ignore AI Models (Share these via Google Drive/Discord instead)
 *.pt
