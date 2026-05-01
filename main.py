@@ -1,10 +1,21 @@
 import os
 import sys
 import certifi 
+import time
+import threading 
+import webbrowser
+import tkinter as tk
+from tkinter import scrolledtext
+import queue
+import multiprocessing
 
 # 🔥 THE SSL CERTIFICATE FIX
 os.environ['SSL_CERT_FILE'] = certifi.where()
 os.environ['REQUESTS_CA_BUNDLE'] = certifi.where()
+
+# 🔥 ULTRALYTICS SUBPROCESS FIX (Gag the Analytics via Env Vars)
+os.environ['YOLO_UPDATE_CHECK'] = 'false'
+os.environ['YOLO_OFFLINE'] = 'true'
 
 # 🔥 Silence the annoying console spam
 os.environ["OPENCV_LOG_LEVEL"] = "FATAL"
@@ -15,9 +26,7 @@ if getattr(sys, 'frozen', False):
     os.environ["OPENCV_VIDEOIO_PLUGIN_PATH"] = plugin_path
 
 import cv2
-import threading
 import onnxruntime as ort
-import yt_dlp
 import requests
 import re
 from ultralytics import YOLO
@@ -38,26 +47,56 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 # ==========================================
 # 2. ENGINE STATE VARIABLES 
 # ==========================================
-current_stream_url = "https://e1-eu8.angelcam.com/cameras/108466/streams/hls/playlist.m3u8?token=eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9%2EeyJpYXQiOjE3Nzc0NTQwNTgsIm5iZiI6MTc3NzQ1MzkzOCwiZXhwIjoxNzc3NDYxMjU4LCJkaWQiOiIxMDg0NjYifQ%2EBMkTdIkV30p7JSJ2WupGKLrAtnN45TWcnkVtdRqtC6E"
+current_stream_url = "https://e1-eu8.angelcam.com/cameras/108466/streams/hls/playlist.m3u8"
 stream_changed = False
-
 current_session_id = "default_startup_session"
 current_camera_name = "Default Cam"
 
-# 🔥 NEW: Simple set to track unique vehicles
-seen_track_ids = set()
+track_history = {} 
+logged_track_ids = set()
+SPEED_MULTIPLIER = 1
+total_session_logs = 0
 
-def log_to_database(vehicle_type):
-    try:
-        data = {
-            "vehicle_type": vehicle_type, 
-            "session_id": current_session_id,
-            "camera_name": current_camera_name
-        }
-        supabase.table("traffic_logs").insert(data).execute()
-        print(f"✅ LOGGED: [{current_camera_name}] {vehicle_type}")
-    except Exception as e:
-        print(f"❌ DB ERROR: {e}")
+global_jpeg_bytes = None
+engine_running = True
+
+db_queue = queue.Queue()
+
+# --- THREAD-SAFE GUI UPDATERS ---
+def update_gui_status(message):
+    if 'app_window' in globals():
+        app_window.status_var.set(message)
+
+def log_event(message):
+    if 'app_window' in globals():
+        app_window.log_area.insert(tk.END, message + "\n")
+        app_window.log_area.see(tk.END)
+
+def database_worker():
+    global total_session_logs
+    while engine_running:
+        try:
+            data = db_queue.get(timeout=1)
+            supabase.table("traffic_logs").insert(data).execute()
+            
+            total_session_logs += 1
+            status_msg = f"⚡ LIVE: {total_session_logs} detections | Latest: [{data['camera_name']}] {data['vehicle_type']} @ {data['estimated_speed']} km/h"
+            update_gui_status(status_msg)
+            
+            db_queue.task_done()
+        except queue.Empty:
+            continue 
+        except Exception as e:
+            log_event(f"❌ DB ERROR: {e}")
+
+def log_to_database(vehicle_type, estimated_speed):
+    data = {
+        "vehicle_type": vehicle_type, 
+        "session_id": current_session_id,
+        "camera_name": current_camera_name,
+        "estimated_speed": estimated_speed
+    }
+    db_queue.put(data)
 
 # ==========================================
 # 3. THE MATH & HARDWARE ENGINE
@@ -67,7 +106,7 @@ def patched_session(path_or_bytes, sess_options=None, providers=None, provider_o
     smart_providers = ['CUDAExecutionProvider', 'DmlExecutionProvider', 'CPUExecutionProvider']
     available = ort.get_available_providers()
     active_providers = [p for p in smart_providers if p in available]
-    print(f"Hardware Engine Selected: {active_providers[0]}")
+    log_event(f"⚙️ Hardware Engine Selected: {active_providers[0]}")
     return original_session(path_or_bytes, sess_options, active_providers, provider_options)
 
 ort.InferenceSession = patched_session
@@ -75,34 +114,37 @@ ort.InferenceSession = patched_session
 import ultralytics
 ultralytics.utils.checks.check_requirements = lambda *args, **kwargs: None
 
-print("Loading Original 1.6k Custom AI ONNX model...")
-model = YOLO('best.onnx', task='detect')
-
 custom_names = {0: 'SUV', 1: 'Motorcycle', 2: 'E-trike', 3: 'Jeepney', 4: 'Person', 
                 5: 'Sedan', 6: 'Tricycle', 7: 'Truck', 8: 'Tuktuk', 9: 'Van'}
 
 # ==========================================
-# 4. THE VIDEO GENERATOR
+# 4. 🔥 THE BACKGROUND AI WORKER THREAD
 # ==========================================
-def generate_frames():
-    global current_stream_url, stream_changed, seen_track_ids
+def ai_engine_worker():
+    global current_stream_url, stream_changed, track_history, logged_track_ids, global_jpeg_bytes
     
-    cap = cv2.VideoCapture(current_stream_url, cv2.CAP_FFMPEG)
+    log_event("⏳ Loading AI Model... Please wait.")
+    model = YOLO('best.onnx', task='detect')
+    log_event("✅ Model Loaded Successfully!")
+    
+    cap = None
 
-    while True:
-        if stream_changed:
-            print(f"🔄 Switching to new stream for {current_camera_name}...")
-            cap.release()
+    while engine_running:
+        if stream_changed or cap is None:
+            if cap: cap.release()
             cap = cv2.VideoCapture(current_stream_url, cv2.CAP_FFMPEG)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1) 
             stream_changed = False
-
+            track_history.clear()
+            logged_track_ids.clear()
+            log_event(f"📡 Tunneled into video stream for: {current_camera_name}")
+            
         success, frame = cap.read()
         if not success:
-            print("❌ ERROR: Cannot grab frame! Is the camera blocked?")
-            cv2.waitKey(1000) 
+            time.sleep(0.5) 
             continue
 
+        current_timestamp = time.time()
         results = model.track(frame, conf=0.50, persist=True, tracker="bytetrack.yaml", verbose=False)
         
         if len(results[0].boxes) > 0:
@@ -122,53 +164,72 @@ def generate_frames():
 
                 cv2.circle(annotated_frame, current_center, 4, (0, 255, 0), -1)
 
-                # 🔥 NEW: If we haven't seen this track_id yet, log it!
-                if track_id not in seen_track_ids:
-                    seen_track_ids.add(track_id)
-                    # Push to DB in background
-                    threading.Thread(target=log_to_database, args=(vehicle_type,)).start()
+                if track_id not in track_history:
+                    track_history[track_id] = []
                 
-        ret, buffer = cv2.imencode('.jpg', annotated_frame)
-        frame_bytes = buffer.tobytes()
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+                track_history[track_id].append((current_center[0], current_center[1], current_timestamp))
+
+                if len(track_history[track_id]) >= 3 and track_id not in logged_track_ids:
+                    p1_x, p1_y, t1 = track_history[track_id][0]
+                    p2_x, p2_y, t2 = track_history[track_id][-1]
+                    
+                    time_elapsed = t2 - t1
+                    
+                    if time_elapsed > 0.05: 
+                        pixel_dist = ((p2_x - p1_x)**2 + (p2_y - p1_y)**2)**0.5
+                        pixels_per_second = pixel_dist / time_elapsed
+                        estimated_speed = round(pixels_per_second * SPEED_MULTIPLIER, 1) 
+
+                        if estimated_speed > 120.0: estimated_speed = 120.0
+                        if estimated_speed < 5.0: estimated_speed = 5.0
+
+                        logged_track_ids.add(track_id)
+                        log_to_database(vehicle_type, estimated_speed)
+                
+        ret, buffer = cv2.imencode('.jpg', annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        if ret:
+            global_jpeg_bytes = buffer.tobytes()
 
 # ==========================================
-# 5. API ENDPOINTS & STREAM SNIPER
+# 5. API ENDPOINTS & HTTP STREAMING
 # ==========================================
+def generate_network_stream():
+    global global_jpeg_bytes
+    while True:
+        if global_jpeg_bytes is not None:
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + global_jpeg_bytes + b'\r\n')
+        time.sleep(0.03) 
+
 @app.route('/')
 def index():
     return redirect('/video_feed')
 
+@app.route('/health', methods=['GET'])
+def health_check():
+    return jsonify({"status": "ok"}), 200
+
 @app.route('/video_feed')
 def video_feed():
-    return Response(generate_frames(), mimetype='multipart/x-mixed-replace; boundary=frame')
+    return Response(generate_network_stream(), mimetype='multipart/x-mixed-replace; boundary=frame')
 
 def extract_stream_url(webpage_url):
-    if ".m3u8" in webpage_url:
+    if ".m3u8" in webpage_url: 
         return webpage_url
+    
     try:
-        ydl_opts = {'quiet': True, 'format': 'best'}
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info_dict = ydl.extract_info(webpage_url, download=False)
-            found_url = info_dict.get('url')
-            if found_url:
-                return found_url
-    except Exception:
-        pass
-    try:
-        headers = {'User-Agent': 'Mozilla/5.0'}
-        response = requests.get(webpage_url, headers=headers, timeout=10)
-        matches = re.findall(r'(https?://[^\s"\'<>]+m3u8[^\s"\'<>]*)', response.text)
-        if matches:
+        res = requests.get(webpage_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=10)
+        matches = re.findall(r'(https?://[^\s"\'<>]+m3u8[^\s"\'<>]*)', res.text)
+        if matches: 
             return matches[0].replace('\\/', '/')
-    except Exception:
+    except Exception: 
         pass
+        
     return None
 
 @app.route('/update_stream', methods=['POST'])
 def update_stream():
-    global current_stream_url, stream_changed, current_session_id, current_camera_name, seen_track_ids
+    global current_stream_url, stream_changed, current_session_id, current_camera_name
     
     data = request.json
     user_url = data.get('url')
@@ -183,17 +244,75 @@ def update_stream():
         current_session_id = data.get('session_id', 'unknown_session')
         current_camera_name = data.get('camera_name', 'Custom Stream')
         
-        # 🔥 Clear the tracker memory for the new camera!
-        seen_track_ids.clear()
         stream_changed = True
-        
         return jsonify({"status": "success", "message": "Stream updated!"})
     else:
         return jsonify({"status": "error", "message": "Could not find a video token on that webpage."}), 400
 
+def run_flask():
+    app.run(host='0.0.0.0', port=5000, threaded=True, use_reloader=False)
+
+# ==========================================
+# 6. 🔥 THE DESKTOP GUI (TKINTER)
+# ==========================================
+class NeuraSenseApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        
+        self.title("NeuraSense AI Engine")
+        self.geometry("650x450")
+        self.configure(bg="#1C252B") 
+        self.resizable(False, False)
+        
+        self.protocol("WM_DELETE_WINDOW", self.shutdown_engine)
+
+        main_frame = tk.Frame(self, bg="#1C252B", padx=20, pady=20)
+        main_frame.pack(fill=tk.BOTH, expand=True)
+
+        lbl_title = tk.Label(main_frame, text="🚀 NEURASENSE AI ENGINE", font=("Segoe UI", 16, "bold"), bg="#1C252B", fg="#FFFFFF")
+        lbl_title.pack(anchor="w", pady=(0, 5))
+        
+        lbl_sub = tk.Label(main_frame, text="Tunneling active on http://localhost:5000", font=("Segoe UI", 10), bg="#1C252B", fg="#06B6D4")
+        lbl_sub.pack(anchor="w", pady=(0, 15))
+
+        self.log_area = scrolledtext.ScrolledText(main_frame, height=10, bg="#141B20", fg="#63676D", font=("Consolas", 10), bd=0, padx=10, pady=10)
+        self.log_area.pack(fill=tk.BOTH, expand=True, pady=(0, 15))
+        self.log_area.insert(tk.END, "System Initializing...\n")
+
+        self.status_var = tk.StringVar()
+        self.status_var.set("⚡ LIVE: Waiting for video feed...")
+        lbl_status = tk.Label(main_frame, textvariable=self.status_var, font=("Segoe UI", 11, "bold"), bg="#1C252B", fg="#10B981")
+        lbl_status.pack(anchor="w", pady=(0, 20))
+
+        btn_frame = tk.Frame(main_frame, bg="#1C252B")
+        btn_frame.pack(fill=tk.X)
+
+        btn_dash = tk.Button(btn_frame, text="Open Web Dashboard", font=("Segoe UI", 10, "bold"), bg="#06B6D4", fg="white", relief="flat", padx=15, pady=8, cursor="hand2", command=self.open_dashboard)
+        btn_dash.pack(side=tk.LEFT)
+
+        btn_exit = tk.Button(btn_frame, text="Shutdown Engine", font=("Segoe UI", 10, "bold"), bg="#EF4444", fg="white", relief="flat", padx=15, pady=8, cursor="hand2", command=self.shutdown_engine)
+        btn_exit.pack(side=tk.RIGHT)
+
+    def open_dashboard(self):
+        webbrowser.open("http://localhost:5173") 
+
+    def shutdown_engine(self):
+        global engine_running
+        engine_running = False
+        self.destroy()
+        os._exit(0) 
+
 if __name__ == '__main__':
-    print("\n" + "="*50)
-    print("🚀 NEURASENSE AI ENGINE IS RUNNING!")
-    print("Listening on http://localhost:5000")
-    print("="*50 + "\n")
-    app.run(host='0.0.0.0', port=5000, threaded=True)
+    # Keep freeze_support to protect against PyInstaller multi-threading issues
+    multiprocessing.freeze_support()
+    
+    # 🔥 THE ULTIMATE GHOST WINDOW KILLER
+    if len(sys.argv) > 1 and not sys.argv[1].startswith('--multiprocessing'):
+        sys.exit(0)
+    
+    threading.Thread(target=run_flask, daemon=True).start()
+    threading.Thread(target=ai_engine_worker, daemon=True).start()
+    threading.Thread(target=database_worker, daemon=True).start()
+    
+    app_window = NeuraSenseApp()
+    app_window.mainloop()
